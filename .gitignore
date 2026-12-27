@@ -1,0 +1,17 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Django
+db.sqlite3
+.cache/
+
+# Raw downloads used only by build_geodata (about 40 MB)
+data/raw/
+
+# Local notes
+LOOM_SCRIPT.md
+.DS_Store
+.env
