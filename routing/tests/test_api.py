@@ -38,11 +38,11 @@ def ok_response(body):
     return resp
 
 
-def stations_on_line(start, end, prices):
-    """Synthetic truck stops spread evenly along the fake road (first one at the start)."""
+def stations_on_line(start, end, prices, first=0.0):
+    """Synthetic truck stops spread evenly along the fake road, from the fraction ``first`` of the way on."""
     out = []
     for i, price in enumerate(prices):
-        f = i / len(prices)
+        f = first + (1 - first) * i / len(prices)
         out.append({
             "id": 1000 + i, "name": f"TEST STOP {i}", "address": f"I-55 EXIT {i}", "city": "Testville",
             "state": "IL", "price": price, "lat": start[0] + f * (end[0] - start[0]),
@@ -55,11 +55,12 @@ class ApiTestBase(TestCase):
     prices = [3.40, 3.10, 3.60, 2.95, 3.30, 3.20]
 
     offset_miles = 0.0  # move every station this far to the side of the road
+    first = 0.0  # where the first station sits, as a fraction of the road
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         path = Path(self.tmp.name) / "stations.json"
-        stations = stations_on_line(CHICAGO, ST_LOUIS, self.prices)
+        stations = stations_on_line(CHICAGO, ST_LOUIS, self.prices, self.first)
         if self.offset_miles:
             # Unit vector at right angles to the road, in miles, converted back to degrees.
             kx = 69.0 * np.cos(np.radians((CHICAGO[0] + ST_LOUIS[0]) / 2))
@@ -122,6 +123,7 @@ class RouteApiTests(ApiTestBase):
         self.assertEqual(self.osrm_get.call_count, 1)  # no new call
         self.assertEqual(second["meta"]["routing_api_calls"], 0)
         self.assertEqual(second["summary"], first["summary"])
+        self.assertEqual(second["meta"]["timings_ms"], {"routing": 0.0, "stations_and_optimizer": 0.0})
         # Different settings for the same trip reuse the cached route too.
         self.plan(range_miles=200)
         self.assertEqual(self.osrm_get.call_count, 1)
@@ -139,6 +141,17 @@ class RouteApiTests(ApiTestBase):
         self.assertContains(page, "leaflet")
         self.assertContains(page, "Chicago, IL")
         self.assertEqual(self.osrm_get.call_count, 1)
+
+    def test_map_page_sends_a_referrer_to_the_tile_server(self):
+        # Without one, OpenStreetMap answers with "403 Access blocked" tiles.
+        page = self.client.get("/api/route/map/", {"start": "Chicago, IL", "finish": "St. Louis, MO"})
+        self.assertEqual(page.headers["Referrer-Policy"], "strict-origin-when-cross-origin")
+
+    def test_framework_errors_use_the_same_shape(self):
+        bad_json = self.client.post("/api/route/", "{bad", content_type="application/json")
+        self.assertEqual((bad_json.status_code, bad_json.json()["error"]["code"]), (400, "parse_error"))
+        bad_method = self.client.delete("/api/route/")
+        self.assertEqual((bad_method.status_code, bad_method.json()["error"]["code"]), (405, "method_not_allowed"))
 
     def test_unknown_place_is_400_with_suggestions(self):
         resp = self.plan(start="Chicgo, IL")
@@ -204,3 +217,44 @@ class FarFromRoadTests(ApiTestBase):
         self.assertEqual(body["summary"]["corridor_miles"], 25.0)
         self.assertTrue(body["meta"]["notes"])
         self.assertTrue(all(s["off_route_miles"] > 10 for s in body["fuel_stops"]))
+
+
+class NoStationNearStartTests(ApiTestBase):
+    prices = [3.40, 3.10, 3.20]
+    first = 0.4  # about 100 miles from the start, like leaving Los Angeles
+
+    def test_leaves_with_just_enough_to_reach_the_first_station(self):
+        body = self.plan().json()
+        dep, stops, summary = body["departure_fuel"], body["fuel_stops"], body["summary"]
+        self.assertAlmostEqual(dep["gallons"], stops[0]["mile_marker"] / 10, delta=0.02)
+        self.assertAlmostEqual(stops[0]["tank_on_arrival_gallons"], 0, delta=0.02)
+        # Every mile is still paid for, and the total includes the fuel bought before leaving.
+        self.assertAlmostEqual(summary["total_gallons"], body["route"]["distance_miles"] / 10, delta=0.05)
+        self.assertAlmostEqual(summary["total_cost"], dep["cost"] + sum(s["cost"] for s in stops), places=2)
+        self.assertTrue(body["meta"]["notes"])
+
+    def test_first_station_beyond_a_full_tank_is_422(self):
+        resp = self.plan(range_miles=60)
+        self.assertEqual((resp.status_code, resp.json()["error"]["code"]), (422, "no_fuel_in_range"))
+
+    def test_not_used_when_the_tank_already_reaches_a_station(self):
+        body = self.plan(start_fuel_gallons=20).json()
+        self.assertIsNone(body["departure_fuel"])
+
+    def test_map_page_lists_the_departure_fuel(self):
+        page = self.client.get("/api/route/map/", {"start": "Chicago, IL", "finish": "St. Louis, MO"})
+        self.assertContains(page, "Before you leave")
+
+
+class NoStationOnRouteTests(ApiTestBase):
+    prices = [3.40]
+    offset_miles = 80.0  # outside even the widest corridor, like Los Angeles to San Francisco
+
+    def test_one_tank_covers_the_trip(self):
+        body = self.plan().json()
+        self.assertEqual(body["fuel_stops"], [])
+        self.assertAlmostEqual(body["departure_fuel"]["gallons"], body["route"]["distance_miles"] / 10, delta=0.02)
+        self.assertEqual(body["summary"]["total_cost"], body["departure_fuel"]["cost"])
+
+    def test_trip_longer_than_a_tank_is_422(self):
+        self.assertEqual(self.plan(range_miles=200).status_code, 422)

@@ -184,6 +184,24 @@ def read_gnis(path: Path) -> list[Place]:
     return _drop_ambiguous(out, kinds={"gnis"})
 
 
+def move_onto_land(places: list[Place], gnis: list[Place], outline, max_offshore_miles: float = 1.0):
+    """Swap Census points that sit in open water for the USGS point of the same town.
+
+    The Census gives the middle of a city's legal area. San Francisco's includes
+    islands 30 miles offshore, which puts its "middle" in the Pacific.
+    Returns the corrected places and the labels of those that moved.
+    """
+    town_points = {(p.state, normalize(p.name)): p for p in gnis}
+    fixed, moved = [], []
+    for p in places:
+        town = town_points.get((p.state, normalize(p.name)))
+        if town and not outline.covers(p.lat, p.lon, tolerance_miles=max_offshore_miles):
+            p = Place(p.name, p.state, town.lat, town.lon, p.kind)
+            moved.append(p.label)
+        fixed.append(p)
+    return fixed, moved
+
+
 def _drop_ambiguous(places: list[Place], kinds: set[str], max_spread_miles: float = 25.0) -> list[Place]:
     """Keep one entry per name and state; drop names that point to places far apart.
 

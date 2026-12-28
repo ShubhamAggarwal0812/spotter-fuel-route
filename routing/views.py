@@ -60,7 +60,7 @@ class RoutePlanView(APIView):
         params = {k: data[k] for k in MAP_PARAMS if k in data and data[k] not in (None, "")}
         plan = {**plan, "map_url": request.build_absolute_uri("/api/route/map/") + "?" + urlencode(params)}
         # Keep the big pieces at the end so the JSON reads top-down in Postman.
-        order = ["start", "finish", "route", "vehicle", "summary", "fuel_stops", "map_url", "meta", "geojson"]
+        order = ["start", "finish", "route", "vehicle", "summary", "departure_fuel", "fuel_stops", "map_url", "meta", "geojson"]
         return Response({k: plan[k] for k in order}, status=status.HTTP_200_OK)
 
 

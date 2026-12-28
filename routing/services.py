@@ -9,12 +9,12 @@ from django.conf import settings
 from django.core.cache import cache
 
 from . import osrm
-from .geo import cumulative_miles, simplify, stations_along_route
+from .geo import RouteMatch, cumulative_miles, haversine_np, simplify, stations_along_route
 from .locations import Location, resolve
-from .optimizer import Candidate, InfeasibleRoute, plan_fuel
-from .stations import station_index
+from .optimizer import Candidate, FuelPlan, InfeasibleRoute, plan_fuel
+from .stations import StationIndex, station_index
 
-PLAN_CACHE_VERSION = 2
+PLAN_CACHE_VERSION = 3
 WIDER_CORRIDORS = (25.0, 50.0)
 
 
@@ -56,6 +56,7 @@ def plan_trip(req: TripRequest) -> dict:
         plan = dict(cached)
         plan["start"], plan["finish"] = start.as_dict(), finish.as_dict()
         plan["meta"] = {**plan["meta"], "routing_api_calls": 0, "route_cache": "hit", "plan_cache": "hit",
+                        "timings_ms": {"routing": 0.0, "stations_and_optimizer": 0.0},
                         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
         return plan
 
@@ -67,37 +68,23 @@ def plan_trip(req: TripRequest) -> dict:
     if cum[-1] > 0:
         cum *= route.distance_miles / cum[-1]
 
-    common = dict(
-        range_miles=req.range_miles,
-        mpg=req.mpg,
-        start_fuel_gallons=req.start_fuel_gallons,
-        max_first_stop_miles=settings.FUEL_ROUTE["MAX_FIRST_STOP_MILES"],
-    )
+    choice = _choose_plan(req, route, cum, stations)
+    fuel, candidates, match = choice.fuel, choice.candidates, choice.match
+    departure = _departure_fuel(choice.departure_gallons, start, stations)
     notes: list[str] = []
-    # If no plan fits inside the requested corridor, look a little farther from the road.
-    corridors = [req.corridor_miles] + [w for w in WIDER_CORRIDORS if w > req.corridor_miles]
-    first_error = None
-    for corridor in corridors:
-        match = stations_along_route(route.lats, route.lons, cum, stations.lats, stations.lons, corridor)
-        candidates = [
-            Candidate(int(i), float(m), float(stations.prices[i]))
-            for i, m in zip(match.indices, match.mile_markers)
-        ]
-        try:
-            fuel = plan_fuel(candidates, route.distance_miles, stop_penalty=req.stop_penalty, **common)
-            break
-        except InfeasibleRoute as exc:
-            first_error = first_error or exc
-    else:
-        raise first_error
-    if corridor != req.corridor_miles:
+    if choice.corridor_miles != req.corridor_miles:
         notes.append(
             f"No plan worked with stations within {req.corridor_miles:g} miles of the route, "
-            f"so stations up to {corridor:g} miles away were used."
+            f"so stations up to {choice.corridor_miles:g} miles away were used."
+        )
+    if departure:
+        notes.append(
+            f"The price list has no station close enough to the start, so the plan leaves with "
+            f"{departure['gallons']:g} gallons bought locally: just enough to reach "
+            f"{'the first listed station' if fuel.purchases else 'the finish'}. It is priced at the listed "
+            f"station nearest to the start ({departure['priced_at']})."
         )
     off_route = {int(i): float(d) for i, d in zip(match.indices, match.off_route_miles)}
-    # Same route with no stop penalty: the lowest possible bill, for comparison.
-    cheapest = fuel if req.stop_penalty == 0 else plan_fuel(candidates, route.distance_miles, **common)
     t_opt = time.perf_counter()
 
     stops = []
@@ -123,7 +110,10 @@ def plan_trip(req: TripRequest) -> dict:
             }
         )
 
-    total_cost = round(sum(s["cost"] for s in stops), 2)
+    stops_cost = round(sum(s["cost"] for s in stops), 2)
+    departure_cost = departure["cost"] if departure else 0.0
+    total_cost = round(stops_cost + departure_cost, 2)
+    total_gallons = fuel.total_gallons + choice.departure_gallons
     corridor_avg = float(np.mean([c.price for c in candidates])) if candidates else None
     keep = simplify(route.lats, route.lons, tolerance_miles=0.05)
     line = [[round(float(route.lons[i]), 5), round(float(route.lats[i]), 5)] for i in keep]
@@ -142,20 +132,21 @@ def plan_trip(req: TripRequest) -> dict:
             "tank_gallons": round(req.range_miles / req.mpg, 2),
             "start_fuel_gallons": req.start_fuel_gallons,
         },
+        "departure_fuel": departure,
         "fuel_stops": stops,
         "summary": {
             "stops": len(stops),
-            "total_gallons": round(fuel.total_gallons, 2),
+            "total_gallons": round(total_gallons, 2),
             "total_cost": total_cost,
-            "average_price_paid": round(total_cost / fuel.total_gallons, 3) if fuel.total_gallons else None,
-            "cheapest_possible_cost": round(cheapest.total_cost, 2),
-            "cheapest_possible_stops": len(cheapest.purchases),
+            "average_price_paid": round(total_cost / total_gallons, 3) if total_gallons else None,
+            "cheapest_possible_cost": round(choice.cheapest.total_cost + departure_cost, 2),
+            "cheapest_possible_stops": len(choice.cheapest.purchases),
             "stop_penalty": req.stop_penalty,
             "stations_considered": len(candidates),
-            "corridor_miles": corridor,
+            "corridor_miles": choice.corridor_miles,
             "average_price_near_route": round(corridor_avg, 3) if corridor_avg is not None else None,
             "savings_vs_average_price": (
-                round(corridor_avg * fuel.total_gallons - total_cost, 2) if corridor_avg is not None else None
+                round(corridor_avg * fuel.total_gallons - stops_cost, 2) if corridor_avg is not None else None
             ),
         },
         "geojson": _geojson(line, start, finish, stops, route.distance_miles),
@@ -173,6 +164,84 @@ def plan_trip(req: TripRequest) -> dict:
     }
     cache.set(key, plan)
     return plan
+
+
+@dataclass
+class PlanChoice:
+    fuel: FuelPlan
+    cheapest: FuelPlan  # same rules with no stop penalty: the lowest possible bill, for comparison
+    candidates: list[Candidate]
+    match: RouteMatch
+    corridor_miles: float
+    departure_gallons: float  # fuel to add before leaving, when no listed station is near the start
+
+
+def _choose_plan(req: TripRequest, route: osrm.Route, cum: np.ndarray, stations: StationIndex) -> PlanChoice:
+    """Find a plan, relaxing the rules one step at a time.
+
+    1. Stations inside the requested corridor, then wider ones.
+    2. If the price list has nothing near the start (most of California), leave with
+       just enough fuel to reach the first listed station, or the finish.
+    """
+
+    def attempt(candidates, start_gallons):
+        def plan(penalty):
+            return plan_fuel(
+                candidates,
+                route.distance_miles,
+                range_miles=req.range_miles,
+                mpg=req.mpg,
+                start_fuel_gallons=start_gallons,
+                max_first_stop_miles=settings.FUEL_ROUTE["MAX_FIRST_STOP_MILES"],
+                stop_penalty=penalty,
+            )
+
+        fuel = plan(req.stop_penalty)
+        return fuel, fuel if req.stop_penalty == 0 else plan(0.0)
+
+    first_error = None
+    tried = []
+    for corridor in [req.corridor_miles] + [w for w in WIDER_CORRIDORS if w > req.corridor_miles]:
+        match = stations_along_route(route.lats, route.lons, cum, stations.lats, stations.lons, corridor)
+        candidates = [
+            Candidate(int(i), float(m), float(stations.prices[i]))
+            for i, m in zip(match.indices, match.mile_markers)
+        ]
+        try:
+            return PlanChoice(*attempt(candidates, req.start_fuel_gallons), candidates, match, corridor, 0.0)
+        except InfeasibleRoute as exc:
+            first_error = first_error or exc
+            tried.append((corridor, match, candidates))
+
+    for corridor, match, candidates in tried:
+        first_mile = min([c.mile for c in candidates] + [route.distance_miles])
+        needed = first_mile / req.mpg
+        if needed <= req.start_fuel_gallons or first_mile > req.range_miles:
+            continue  # the start isn't the problem, or a full tank wouldn't get there
+        try:
+            return PlanChoice(
+                *attempt(candidates, needed), candidates, match, corridor, needed - req.start_fuel_gallons
+            )
+        except InfeasibleRoute:
+            continue
+    raise first_error
+
+
+def _departure_fuel(gallons: float, start: Location, stations: StationIndex) -> dict | None:
+    """Price the fuel bought before leaving at the listed station nearest to the start."""
+    if gallons <= 0:
+        return None
+    miles = haversine_np(start.lat, start.lon, stations.lats, stations.lons)
+    i = int(np.argmin(miles))
+    rec = stations.records[i]
+    price = float(stations.prices[i])
+    return {
+        "gallons": round(gallons, 2),
+        "price_per_gallon": round(price, 3),
+        "cost": round(gallons * price, 2),
+        "priced_at": f"{rec['name']}, {rec['city']}, {rec['state']}",
+        "priced_at_miles_away": round(float(miles[i]), 1),
+    }
 
 
 def _resolve(field: str, text: str) -> Location:

@@ -1,3 +1,4 @@
+import math
 import random
 
 from django.test import SimpleTestCase
@@ -20,6 +21,20 @@ def per_mile_lower_bound(stations, route_miles, range_miles, mpg):
         prices = [p for m, p in stations if m <= k and m + range_miles >= k + 1]
         total += min(prices) / mpg
     return total
+
+
+def cheapest_with_penalty(stations, route_miles, range_miles, mpg, penalty):
+    """Brute force: a table over every whole mile of fuel left in the tank."""
+    fuel = [0.0] + [math.inf] * range_miles  # fuel[x] = lowest cost to be here with x miles left
+    here = 0
+    for mile, price in stations:
+        arrive = fuel[mile - here:] + [math.inf] * (mile - here)
+        fuel = [
+            min([arrive[y]] + [arrive[x] + (y - x) * price / mpg + penalty for x in range(y)])
+            for y in range(range_miles + 1)
+        ]
+        here = mile
+    return min(fuel[route_miles - here:], default=math.inf)
 
 
 class OptimizerTests(SimpleTestCase):
@@ -96,3 +111,19 @@ class OptimizerTests(SimpleTestCase):
             for p in plan.purchases:  # tank limits hold at every stop
                 self.assertGreaterEqual(p.tank_on_arrival_gallons, -1e-9)
                 self.assertLessEqual(p.tank_on_departure_gallons, 50 + 1e-9)
+
+    def test_stop_penalty_plan_matches_brute_force(self):
+        rng = random.Random(11)
+        for _ in range(60):
+            route = rng.randint(30, 300)
+            positions = sorted({0, *rng.sample(range(1, route), k=rng.randint(5, 15))})
+            stations = [(m, round(rng.uniform(2.5, 4.5), 3)) for m in positions]
+            penalty = rng.choice([1, 5, 20])
+            expected = cheapest_with_penalty(stations, route, 60, 10, penalty)
+            cands = [c(i, m, p) for i, (m, p) in enumerate(stations)]
+            try:
+                plan = plan_fuel(cands, route, range_miles=60, mpg=10, stop_penalty=penalty)
+            except InfeasibleRoute:
+                self.assertEqual(expected, math.inf)
+                continue
+            self.assertAlmostEqual(plan.total_cost + penalty * len(plan.purchases), expected, places=6)

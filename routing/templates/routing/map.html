@@ -20,6 +20,7 @@
     ol { padding: 0; margin: 0; list-style: none; }
     li { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; cursor: pointer; }
     li:hover { border-color: #2563eb; }
+    .note { background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 8px 10px; margin: 0 0 10px; font-size: 12px; }
     .badge { display: inline-block; width: 22px; height: 22px; border-radius: 50%; background: #2563eb; color: #fff;
              text-align: center; line-height: 22px; font-size: 12px; font-weight: 600; margin-right: 6px; }
     .stop-icon { background: #2563eb; color: #fff; border: 2px solid #fff; border-radius: 50%; text-align: center;
@@ -39,7 +40,15 @@
       <div><span class="muted">Gallons</span><b>{{ plan.summary.total_gallons|floatformat:1 }}</b></div>
       <div><span class="muted">Stops</span><b>{{ plan.summary.stops }}</b></div>
     </div>
+    {% for note in plan.meta.notes %}<p class="note">{{ note }}</p>{% endfor %}
     <ol id="stops">
+      {% if plan.departure_fuel %}
+      <li>
+        <b>Before you leave</b>
+        <div class="muted">Priced at {{ plan.departure_fuel.priced_at }}</div>
+        <div>{{ plan.departure_fuel.gallons }} gal × ${{ plan.departure_fuel.price_per_gallon }} = <b>${{ plan.departure_fuel.cost|floatformat:2 }}</b></div>
+      </li>
+      {% endif %}
       {% for s in plan.fuel_stops %}
       <li data-stop="{{ s.stop }}">
         <span class="badge">{{ s.stop }}</span><b>{{ s.name }}</b>
@@ -47,7 +56,7 @@
         <div>{{ s.gallons }} gal × ${{ s.price_per_gallon }} = <b>${{ s.cost|floatformat:2 }}</b></div>
       </li>
       {% empty %}
-      <li>No fuel needed: the tank already covers this trip.</li>
+      <li>No stops needed: the tank covers this trip.</li>
       {% endfor %}
     </ol>
     <p class="muted">Stations are placed at their town's center, so a pin can sit a few miles from the exit.

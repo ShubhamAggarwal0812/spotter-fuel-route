@@ -28,6 +28,10 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
 ]
 
+# Django's default ("same-origin") hides the referrer from other sites, and
+# OpenStreetMap's tile server then answers with "403 Access blocked" tiles.
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+
 ROOT_URLCONF = "config.urls"
 
 TEMPLATES = [
@@ -65,6 +69,7 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
     "UNAUTHENTICATED_USER": None,
+    "EXCEPTION_HANDLER": "routing.errors.api_exception_handler",
 }
 
 # --- Fuel route planner -------------------------------------------------------
@@ -80,6 +85,7 @@ FUEL_ROUTE = {
     "NOMINATIM_URL": os.environ.get("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search"),
     "STATIONS_FILE": DATA_DIR / "stations.json",
     "PLACES_FILE": DATA_DIR / "us_places.csv.gz",
+    "OUTLINE_FILE": DATA_DIR / "us_outline.csv.gz",
     "DEFAULT_RANGE_MILES": 500.0,
     "DEFAULT_MPG": 10.0,
     "DEFAULT_CORRIDOR_MILES": 10.0,
@@ -88,5 +94,6 @@ FUEL_ROUTE = {
     # that save pennies. 0 gives the plain cheapest plan.
     "DEFAULT_STOP_PENALTY": 5.0,
     # With an empty tank, the first stop must be within this many route miles of the start.
+    # Farther than that, the plan leaves with just enough fuel to reach it ("departure_fuel").
     "MAX_FIRST_STOP_MILES": 50.0,
 }

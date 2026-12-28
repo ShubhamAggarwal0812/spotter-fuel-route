@@ -1,12 +1,13 @@
 """One-time job: put every truck stop in the CSV on the map.
 
-Reads the fuel price CSV and the Census gazetteer files, then writes two small
+Reads the fuel price CSV and the Census gazetteer files, then writes three small
 files that the API loads at startup:
 
 * data/stations.json   one entry per truck stop, with lat/lon
 * data/us_places.csv.gz  US places used to resolve "City, ST" input
+* data/us_outline.csv.gz  the US outline, used to check "lat,lon" input
 
-Both outputs are committed, so this only needs to run again when the CSV changes.
+All three are committed, so this only needs to run again when the CSV changes.
 """
 import csv
 import io
@@ -19,13 +20,16 @@ from urllib.request import Request, urlopen
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
-from routing.gazetteer import STATES, PlaceIndex, read_gazetteer, read_gnis, write_places_file
+from routing.gazetteer import STATES, PlaceIndex, move_onto_land, read_gazetteer, read_gnis, write_places_file
+from routing.outline import Outline, read_kml_rings, write_outline_file
 
 # Public-domain sources from the US Census Bureau and the USGS.
 GAZETTEER_BASE = "https://www2.census.gov/geo/docs/maps-data/data/gazetteer/2025_Gazetteer"
 GAZETTEER_FILES = {"place": "2025_Gaz_place_national", "cousub": "2025_Gaz_cousubs_national"}
 GNIS_URL = "https://prd-tnm.s3.amazonaws.com/StagedProducts/GeographicNames/Topical/PopulatedPlaces_National_Text.zip"
 GNIS_FILE = "PopulatedPlaces_National.txt"
+OUTLINE_FILE = "cb_2025_us_nation_5m.kml"
+OUTLINE_URL = "https://www2.census.gov/geo/tiger/GENZ2025/kml/cb_2025_us_nation_5m.zip"
 
 
 class Command(BaseCommand):
@@ -38,10 +42,16 @@ class Command(BaseCommand):
     def handle(self, *args, **opts):
         raw_dir = Path(opts["raw_dir"])
         raw_dir.mkdir(parents=True, exist_ok=True)
+        rings = read_kml_rings(self._fetch(raw_dir, OUTLINE_FILE, OUTLINE_URL))
+        write_outline_file(rings, Path(settings.FUEL_ROUTE["OUTLINE_FILE"]))
+
         places = []
         for kind, stem in GAZETTEER_FILES.items():
             places += read_gazetteer(self._fetch(raw_dir, f"{stem}.txt", f"{GAZETTEER_BASE}/{stem}.zip"), kind)
-        places += read_gnis(self._fetch(raw_dir, GNIS_FILE, GNIS_URL))
+        gnis = read_gnis(self._fetch(raw_dir, GNIS_FILE, GNIS_URL))
+        places, moved = move_onto_land(places, gnis, Outline(rings))
+        self.stdout.write(f"Census points in open water, moved to the USGS town point: {', '.join(moved)}")
+        places += gnis
         index = PlaceIndex(places)
         write_places_file(index.all_places(), Path(settings.FUEL_ROUTE["PLACES_FILE"]))
         self.stdout.write(f"Places index: {len(index)} US names")

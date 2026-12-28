@@ -52,21 +52,22 @@ Run the tests:
 uv run python manage.py test
 ```
 
-There are 39 tests. They never touch the network; the routing service is mocked.
+There are 52 tests. They never touch the network; the routing service is mocked.
 
-Without uv: `python3.12+ -m venv .venv && .venv/bin/pip install -r requirements.txt`.
+Without uv (Python 3.12 or newer): `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`,
+then use `.venv/bin/python` in place of `uv run python`.
 
 ### One-time data step (already done)
 
-`data/stations.json` and `data/us_places.csv.gz` are committed, so you can skip
-this. To rebuild them after the price file changes:
+`data/stations.json`, `data/us_places.csv.gz` and `data/us_outline.csv.gz` are
+committed, so you can skip this. To rebuild them after the price file changes:
 
 ```bash
 uv run python manage.py build_geodata
 ```
 
-It downloads the public-domain place lists from the US Census Bureau and the
-USGS into `data/raw/` (about 40 MB, not committed) and prints the match rate.
+It downloads the public-domain place lists and US outline from the Census Bureau
+and the USGS into `data/raw/` (about 40 MB, not committed) and prints the match rate.
 
 ## The API
 
@@ -91,6 +92,7 @@ The response, in order:
   - `total_cost`, `total_gallons`, and number of `stops`;
   - `cheapest_possible_cost`: the same trip with no stop penalty;
   - `savings_vs_average_price`.
+- `departure_fuel`: normally `null`. Set when the price list has no station near the start (see Assumptions).
 - `fuel_stops`: one entry per stop, with:
   - the station's name, address, town, mile marker and distance from the road;
   - price per gallon, gallons bought and cost;
@@ -105,6 +107,7 @@ Errors are JSON with a `code` and a plain `message`:
 |---|---|---|
 | 400 | `invalid_input` | A parameter is missing or out of range (details per field). |
 | 400 | `unknown_location` | A place isn't in the USA or can't be found. Close matches are suggested ("Chicgo, IL" → "Chicago, IL"). |
+| 400 | `parse_error` | The JSON body is malformed. |
 | 422 | `no_fuel_in_range` | A stretch of the route has no station within the vehicle's range. The message gives the miles. |
 | 422 | `no_route` | There's no drivable route between the two places. |
 | 502 | `routing_unavailable` | The routing service is down or timed out. |
@@ -142,7 +145,13 @@ would break the "few API calls" rule, so it's done once, offline:
 - Names that point to several far-apart places in one state (Pennsylvania has
   many "Franklin" townships) are left out rather than guessed.
 
+- A few Census points sit in open water: San Francisco's is in the Pacific,
+  because the city limits include islands 30 miles offshore. The build moves
+  those to the USGS point for the town.
+
 The same place list turns the user's "City, ST" into coordinates, in memory.
+A "lat,lon" input is checked against the Census Bureau's US outline, so Windsor
+or Tijuana is rejected even though a US city is next door.
 Only a name the list doesn't know falls back to one OpenStreetMap Nominatim
 lookup. That lookup is cached and sends only the place name. Turn it off with
 `GEOCODER_FALLBACK=0`.
@@ -184,8 +193,8 @@ A pure "cheapest" plan makes silly stops, like 0.2 gallons to save half a
 cent. Chicago to Los Angeles comes out at 17 stops. So each stop costs a
 `stop_penalty` ($5 by default) inside the optimizer only. That brings it to
 7 stops for $5.96 more (1%). The response shows both numbers. With
-`stop_penalty=0` you get the cheapest possible plan. A test checks it against
-a brute-force mile-by-mile lower bound on 200 random routes.
+`stop_penalty=0` you get the cheapest possible plan. Tests check
+both versions against brute-force solutions on 260 random routes.
 
 ## Assumptions
 
@@ -193,6 +202,11 @@ a brute-force mile-by-mile lower bound on 200 random routes.
   (within 50 route miles), and the few miles to reach it are bought there. So
   total gallons always equals trip miles ÷ mpg. Pass `start_fuel_gallons` to
   start with fuel.
+- **No listed station near the start?** Then the plan leaves with just enough
+  fuel to reach the first listed one (or the finish), as long as that fits in
+  one tank. That fuel is in `departure_fuel` and in the totals, priced at the
+  listed station nearest to the start, so treat that part as an estimate. This
+  matters for California, where the CSV has only 8 stations.
 - **The tank may be empty at the finish.** Nothing is bought beyond what the
   trip needs.
 - **Station locations are town centers.** The price list has no coordinates,
@@ -204,10 +218,9 @@ a brute-force mile-by-mile lower bound on 200 random routes.
 
 ## Limitations and next steps
 
-- **California has only 8 stations in the CSV**, all in the far south desert.
-  So trips inside most of California (Los Angeles to San Francisco, say) can't
-  be planned from an empty tank, and return a clear 422. Pass
-  `start_fuel_gallons`, or add data.
+- **California has only 8 stations in the CSV**, all in the far south. A trip
+  like Los Angeles to San Francisco has no listed station on the way, so its
+  whole cost is the `departure_fuel` estimate. Better data would fix this.
 - **Exact station coordinates** would come from parsing the "I-xx, EXIT nn"
   addresses against highway exit data (OpenStreetMap `motorway_junction`
   nodes). That would allow a tighter corridor and real detour costs.
@@ -253,11 +266,13 @@ config/            Django settings and URLs
 routing/
   gazetteer.py     place names → coordinates (Census + USGS)
   locations.py     parse and resolve start/finish
+  outline.py       is a point inside the USA?
   osrm.py          the one routing call, cached
   geo.py           distances, stations along the route, line simplification
   optimizer.py     the fuel plan (DP)
   services.py      puts it together and caches the plan
   views.py         API, map page, health
+  errors.py        one JSON shape for all errors
   templates/       Leaflet map
   management/commands/build_geodata.py   one-time station geocoding
   tests/           optimizer, geometry, locations, API
@@ -265,8 +280,9 @@ data/
   fuel-prices-for-be-assessment.csv      the price list provided
   stations.json                           geocoded truck stops (built)
   us_places.csv.gz                        US place list (built)
+  us_outline.csv.gz                       US outline (built)
 postman/           Postman collection
 ```
 
-Data sources: US Census Bureau 2025 Gazetteer files and USGS GNIS (public
-domain); OpenStreetMap contributors (routing data and map tiles, ODbL).
+Data sources: US Census Bureau 2025 Gazetteer and boundary files, and USGS GNIS
+(public domain); OpenStreetMap contributors (routing data and map tiles, ODbL).

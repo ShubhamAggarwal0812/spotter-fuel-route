@@ -18,12 +18,11 @@ from django.core.cache import cache
 
 from .gazetteer import STATE_BY_NAME, STATES, place_index
 from .geo import haversine_np
+from .outline import us_outline
 
 COORD_RE = re.compile(r"^\s*(-?\d{1,3}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$")
-COUNTRY_SUFFIX_RE = re.compile(r",?\s*(usa|u\.s\.a\.|us|u\.s\.|united states( of america)?)\s*$", re.I)
+COUNTRY_SUFFIX_RE = re.compile(r"[,\s]+(usa|u\.s\.a\.|us|u\.s\.|united states( of america)?)\s*$", re.I)
 ZIP_RE = re.compile(r"\s+\d{5}(-\d{4})?$")
-# A point farther than this from every US place is treated as outside the USA.
-MAX_MILES_FROM_US_PLACE = 30.0
 
 
 class LocationError(ValueError):
@@ -62,6 +61,8 @@ def resolve(query: str) -> Location:
 
     city, state = _split_city_state(q)
     place = place_index().get(city, state)
+    if place is None and city.lower().endswith(" city"):
+        place = place_index().get(city[: -len(" city")], state)  # "New York City" is listed as "New York"
     if place is not None:
         return Location(q, place.label, place.lat, place.lon, "gazetteer")
 
@@ -114,11 +115,10 @@ def _state_code(text: str) -> str | None:
 def _from_coordinates(q: str, lat: float, lon: float) -> Location:
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise LocationError("Coordinates must be 'latitude,longitude', for example '41.88,-87.63'.")
-    lats, lons, labels = _place_arrays()
-    d = haversine_np(lat, lon, lats, lons)
-    i = int(np.argmin(d))
-    if d[i] > MAX_MILES_FROM_US_PLACE:
+    if not us_outline().covers(lat, lon):
         raise LocationError("Those coordinates are not in the USA. Both ends of the trip must be in the USA.")
+    lats, lons, labels = _place_arrays()
+    i = int(np.argmin(haversine_np(lat, lon, lats, lons)))
     return Location(q, f"{lat:.5f},{lon:.5f} (near {labels[i]})", lat, lon, "coordinates")
 
 

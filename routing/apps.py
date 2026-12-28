@@ -28,8 +28,10 @@ class RoutingConfig(AppConfig):
 def _warm():
     from .gazetteer import place_index
     from .locations import _place_arrays
+    from .outline import us_outline
     from .stations import station_index
 
     station_index()
     place_index()
     _place_arrays()
+    us_outline()
